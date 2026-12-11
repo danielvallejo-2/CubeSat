@@ -1,0 +1,172 @@
+#include <WiFi.h>
+#include <esp_now.h>
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BMP280.h>
+
+// Dirección MAC de la Estación Base
+uint8_t broadcastAddress[] = {0x20, 0xE7, 0xC8, 0xBB, 0x0C, 0x78};
+
+const uint8_t MPU_ADDR = 0x68;
+Adafruit_BMP280 bmp;
+
+// Pin analógico para el sensor Hall 49E (KY-024) conectado a 3.3V
+const int PIN_HALL = 34;
+float voltajeCeroHall = 1.65;
+
+typedef struct struct_message {
+    char telemetria[180];
+    int comando_panel;
+} struct_message;
+
+struct_message myData;
+struct_message incomingData;
+esp_now_peer_info_t peerInfo;
+
+String datos_del_pic = "T:0.0,V:0.00";
+bool bmpOk = false;
+bool mpuOk = false;
+
+void OnDataRecv(const esp_now_recv_info *info, const uint8_t *incomingDataPtr, int len) {
+    memcpy(&incomingData, incomingDataPtr, sizeof(incomingData));
+    
+    if (incomingData.comando_panel == 1) {
+        Serial2.write('1'); 
+    } else if (incomingData.comando_panel == 0) {
+        Serial2.write('0');
+    }
+}
+
+bool leerMPU6050(float &ax, float &ay, float &az, float &gx, float &gy, float &gz) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(0x3B);
+    if (Wire.endTransmission(false) != 0) return false;
+
+    uint8_t recibidos = Wire.requestFrom(MPU_ADDR, (uint8_t)14, (uint8_t)true);
+    if (recibidos != 14) return false;
+
+    int16_t rawAx = (Wire.read() << 8) | Wire.read();
+    int16_t rawAy = (Wire.read() << 8) | Wire.read();
+    int16_t rawAz = (Wire.read() << 8) | Wire.read();
+    Wire.read(); Wire.read(); // Temperatura interna del MPU
+    int16_t rawGx = (Wire.read() << 8) | Wire.read();
+    int16_t rawGy = (Wire.read() << 8) | Wire.read();
+    int16_t rawGz = (Wire.read() << 8) | Wire.read();
+
+    // Escalas por defecto: +-2g (16384 LSB/g) y +-250 deg/s (131 LSB/(deg/s))
+    ax = (rawAx / 16384.0) * 9.80665;
+    ay = (rawAy / 16384.0) * 9.80665;
+    az = (rawAz / 16384.0) * 9.80665;
+
+    gx = rawGx / 131.0;
+    gy = rawGy / 131.0;
+    gz = rawGz / 131.0;
+
+    return true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(9600, SERIAL_8N1, 33, 32); 
+  
+  Wire.begin(21, 22);
+  delay(100);
+
+  // 1. Iniciar BMP280 (Presión / Altitud)
+  if (bmp.begin(0x76) || bmp.begin(0x77)) {
+    bmpOk = true;
+    bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,     
+                    Adafruit_BMP280::SAMPLING_X2,     
+                    Adafruit_BMP280::SAMPLING_X16,    
+                    Adafruit_BMP280::FILTER_X16,      
+                    Adafruit_BMP280::STANDBY_MS_500);
+    Serial.println("BMP280 iniciado OK.");
+  } else {
+    Serial.println("Advertencia: BMP280 no detectado.");
+  }
+
+  // 2. Despertar MPU-6050 directamente en 0x68
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B); // PWR_MGMT_1
+  Wire.write(0x00); // Salir de sleep
+  uint8_t errMpu = Wire.endTransmission();
+
+  if (errMpu == 0) {
+    mpuOk = true;
+    Serial.println("MPU-6050 iniciado OK.");
+  } else {
+    mpuOk = false;
+    Serial.print("Advertencia: MPU-6050 error I2C: ");
+    Serial.println(errMpu);
+  }
+
+  // 3. Calibrar punto cero del sensor Hall 49E (50 muestras)
+  long sumaAdc = 0;
+  for (int i = 0; i < 50; i++) {
+    sumaAdc += analogRead(PIN_HALL);
+    delay(5);
+  }
+  voltajeCeroHall = ((sumaAdc / 50.0) / 4095.0) * 3.3;
+  Serial.print("Voltaje cero calibrado 49E: ");
+  Serial.println(voltajeCeroHall, 3);
+
+  // 4. Iniciar ESP-NOW
+  WiFi.mode(WIFI_STA);
+  if (esp_now_init() != ESP_OK) return;
+
+  esp_now_register_recv_cb(OnDataRecv);
+
+  memcpy(peerInfo.peer_addr, broadcastAddress, 6);
+  peerInfo.channel = 1;  
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+}
+
+void loop() {
+  // Leer trama del PIC por UART
+  while (Serial2.available()) {
+    String incomingString = Serial2.readStringUntil('\n');
+    incomingString.trim();
+    if (incomingString.length() > 0 && incomingString.indexOf("T:") >= 0) {
+      datos_del_pic = incomingString; 
+    }
+  }
+
+  // 1. Altitud en metros (resolución 0.1 m)
+  float altitud = bmpOk ? bmp.readAltitude(1013.25) : 0.0;
+
+  // 2. Aceleración (m/s^2, res 0.001) y Giroscopio (deg/s, res 0.1)
+  float ax = 0.0, ay = 0.0, az = 0.0;
+  float gx = 0.0, gy = 0.0, gz = 0.0;
+
+  if (mpuOk) {
+    if (!leerMPU6050(ax, ay, az, gx, gy, gz)) {
+      ax = ay = az = 0.0;
+      gx = gy = gz = 0.0;
+    }
+  }
+
+  // 3. Campo magnético en miligauss (1 mG resolución) usando 49E
+  long sumaHall = 0;
+  for (int i = 0; i < 32; i++) {
+    sumaHall += analogRead(PIN_HALL);
+  }
+  float adcPromedio = sumaHall / 32.0;
+  float voltajeActual = (adcPromedio / 4095.0) * 3.3;
+  int campoMag_mG = round((voltajeActual - voltajeCeroHall) / 0.0000014);
+
+  // Construir trama completa con las resoluciones solicitadas
+  String tramaFinal = datos_del_pic;
+  tramaFinal += " H:" + String(altitud, 1) + "m";
+  tramaFinal += " A(" + String(ax, 3) + "," + String(ay, 3) + "," + String(az, 3) + ")m/s2";
+  tramaFinal += " G(" + String(gx, 1) + "," + String(gy, 1) + "," + String(gz, 1) + ")d/s";
+  tramaFinal += " B:" + String(campoMag_mG) + "mG";
+
+  strncpy(myData.telemetria, tramaFinal.c_str(), sizeof(myData.telemetria) - 1);
+  myData.telemetria[sizeof(myData.telemetria) - 1] = '\0';
+
+  Serial.println(myData.telemetria);
+  esp_now_send(broadcastAddress, (uint8_t *)&myData, sizeof(myData));
+  
+  delay(500);
+}
