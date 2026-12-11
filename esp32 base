@@ -1,0 +1,145 @@
+#include <WiFi.h>
+#include <esp_now.h>
+#include <LiquidCrystal.h>
+
+// Pines de la LCD 16x2
+LiquidCrystal lcd(19, 18, 17, 16, 15, 4);
+
+// Misma estructura y tamaño (180 bytes) que el Satélite
+typedef struct struct_message {
+    char telemetria[180];
+    int comando_panel;
+} struct_message;
+
+struct_message myData;
+struct_message incomingData;
+
+// MAC del ESP32 Satélite
+uint8_t broadcastAddress[] = {0x3C, 0x8A, 0x1F, 0x07, 0x08, 0xA4};
+esp_now_peer_info_t peerInfo;
+
+const int PIN_BOTON = 23;
+bool estado_anterior_boton = LOW;
+int estado_panel_actual = 0;
+
+// Watchdog de enlace con el Satélite
+unsigned long ultimoTiempoMensaje = 0;
+const unsigned long tiempoEsperaSinSenal = 3000;
+bool sateliteConectado = false;
+
+// Marquesina no bloqueante para la Fila 0
+String textoMarquesina = "Esperando telemetria...    ";
+int indiceScroll = 0;
+unsigned long ultimoTiempoScroll = 0;
+const unsigned long velocidadScroll = 450; // Ajusta entre 220 y 400 ms según prefieras
+
+void actualizarFilaInferior() {
+    lcd.setCursor(0, 1);
+    if (sateliteConectado) {
+        lcd.print("Pan:");
+        lcd.print(estado_panel_actual ? "ON " : "OFF");
+        lcd.print("   [OK]   ");
+    } else {
+        lcd.print("SIN SENAL SAT   ");
+    }
+}
+
+void OnDataRecv(const esp_now_recv_info *info, const uint8_t *incomingDataPtr, int len) {
+    memcpy(&incomingData, incomingDataPtr, sizeof(incomingData));
+
+    ultimoTiempoMensaje = millis();
+    bool acabaDeConectar = !sateliteConectado;
+    sateliteConectado = true;
+
+    String nuevaTrama = String(incomingData.telemetria);
+    nuevaTrama.trim();
+    if (nuevaTrama.length() > 0) {
+        textoMarquesina = nuevaTrama + "    ";
+    }
+
+    if (acabaDeConectar) {
+        actualizarFilaInferior();
+    }
+
+    Serial.print("Recibido en Base: ");
+    Serial.println(incomingData.telemetria);
+}
+
+void setup() {
+    Serial.begin(115200);
+    pinMode(PIN_BOTON, INPUT_PULLDOWN);
+
+    estado_panel_actual = 0;
+    myData.comando_panel = 0;
+    estado_anterior_boton = digitalRead(PIN_BOTON);
+
+    lcd.begin(16, 2);
+    lcd.setCursor(0, 0);
+    lcd.print("Estacion Terrena");
+    lcd.setCursor(0, 1);
+    lcd.print("Iniciando...    ");
+    delay(1200);
+
+    WiFi.mode(WIFI_STA);
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("Error iniciando ESP-NOW en Base");
+        return;
+    }
+
+    esp_now_register_recv_cb(OnDataRecv);
+
+    memcpy(peerInfo.peer_addr, broadcastAddress, 6);
+    peerInfo.channel = 1;
+    peerInfo.encrypt = false;
+    esp_now_add_peer(&peerInfo);
+
+    lcd.clear();
+    actualizarFilaInferior();
+}
+
+void loop() {
+    unsigned long ahora = millis();
+
+    // 1. Detectar si se pierde la señal del Satélite (> 3 s)
+    if (sateliteConectado && (ahora - ultimoTiempoMensaje > tiempoEsperaSinSenal)) {
+        sateliteConectado = false;
+        textoMarquesina = "ENLACE PERDIDO CON SATELITE    ";
+        indiceScroll = 0;
+        actualizarFilaInferior();
+        Serial.println("Alerta: Sin senal del satelite.");
+    }
+
+    // 2. Desplazar toda la telemetría de derecha a izquierda en la Fila 0
+    if (ahora - ultimoTiempoScroll >= velocidadScroll) {
+        ultimoTiempoScroll = ahora;
+
+        int len = textoMarquesina.length();
+        if (len > 0) {
+            if (indiceScroll >= len) {
+                indiceScroll = 0;
+            }
+
+            String ventana = "";
+            ventana.reserve(16);
+            for (int i = 0; i < 16; i++) {
+                ventana += textoMarquesina[(indiceScroll + i) % len];
+            }
+
+            lcd.setCursor(0, 0);
+            lcd.print(ventana);
+            indiceScroll++;
+        }
+    }
+
+    // 3. Control del botón del panel
+    bool estado_boton = digitalRead(PIN_BOTON);
+    if (estado_boton == HIGH && estado_anterior_boton == LOW) {
+        estado_panel_actual = !estado_panel_actual;
+        myData.comando_panel = estado_panel_actual;
+
+        esp_now_send(broadcastAddress, (uint8_t *)&myData, sizeof(myData));
+        actualizarFilaInferior();
+        delay(220);
+    }
+    estado_anterior_boton = estado_boton;
+}
